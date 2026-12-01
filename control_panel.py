@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from dependency_mode import engine_mode
 from benchmark import run_benchmark
 from dialogs import (
     ModelEditDialog,
@@ -36,6 +38,7 @@ from dialogs import (
     make_scroll_area,
 )
 from model_manager import (
+    DEFAULT_CRISPASR_URL,
     DEFAULT_FUNASR_MODEL,
     MODELS_DIR,
     _WHISPER_SIZES,
@@ -85,6 +88,7 @@ class ControlPanel(QWidget):
     """Settings and monitoring panel."""
 
     settings_changed = pyqtSignal(dict)
+    dependency_mode_change_requested = pyqtSignal(str)
     model_changed = pyqtSignal(dict)
     models_list_changed = pyqtSignal(list, int)
     subtitle_settings_changed = pyqtSignal(dict)
@@ -113,7 +117,7 @@ class ControlPanel(QWidget):
                 "silence_mode": "auto",
                 "silence_duration": 0.8,
                 "asr_language": config["asr"].get("language", "auto"),
-                "asr_engine": "funasr",
+                "asr_engine": config["asr"].get("asr_engine", "funasr"),
                 "funasr_model": config["asr"].get(
                     "funasr_model", DEFAULT_FUNASR_MODEL
                 ),
@@ -212,25 +216,18 @@ class ControlPanel(QWidget):
 
         self._asr_engine = QComboBox()
         self._asr_engine.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._asr_engine.addItems(
-            [
-                f"[{t('asr_accurate')}] Whisper (faster-whisper)",
-                f"[{t('asr_fast')}] FunASR",
-                "Anime-Whisper (ja, anime/galgame)",
-                "Remote Whisper (remote GPU server)",
-            ]
-        )
-        engine_map_idx = {
-            "whisper": 0,
-            "funasr": 1,
-            "anime-whisper": 2,
-            "remote-whisper": 3,
-        }
-        engine_idx = engine_map_idx.get(s.get("asr_engine"), 0)
-        self._asr_engine.setCurrentIndex(engine_idx)
+        for key, label in (
+            ("whisper", f"[{t('asr_accurate')}] Whisper (faster-whisper)"),
+            ("funasr", f"[{t('asr_fast')}] FunASR"),
+            ("anime-whisper", "Anime-Whisper (ja, anime/galgame)"),
+            ("remote-whisper", "Remote Whisper (remote GPU server)"),
+            ("crispasr", "CrispASR"),
+        ):
+            self._asr_engine.addItem(label, key)
+        self._asr_engine.setCurrentIndex(max(0, self._asr_engine.findData(s.get("asr_engine"))))
         asr_layout.addWidget(QLabel(t("label_engine")), 0, 0)
         asr_layout.addWidget(self._asr_engine, 0, 1)
-        self._asr_engine.currentIndexChanged.connect(self._auto_save)
+        self._asr_engine.currentIndexChanged.connect(self._on_engine_selected)
 
         self._asr_lang = QComboBox()
         for code, native in LANGUAGES:
@@ -242,27 +239,31 @@ class ControlPanel(QWidget):
             self._asr_lang.setCurrentIndex(idx)
         asr_layout.addWidget(QLabel(t("label_language_hint")), 1, 0)
         asr_layout.addWidget(self._asr_lang, 1, 1)
+        self._crispasr_language = QLabel(t("crispasr_language"))
+        asr_layout.addWidget(self._crispasr_language, 1, 1)
         self._asr_lang.currentIndexChanged.connect(self._auto_save)
 
         self._asr_device = QComboBox()
         devices = ["cuda", "cpu"]
         try:
-            import torch
-
-            for i in range(torch.cuda.device_count()):
+            torch = sys.modules.get("torch")
+            for i in range(torch.cuda.device_count() if torch is not None else 0):
                 name = torch.cuda.get_device_name(i)
                 devices.insert(i, f"cuda:{i} ({name})")
-            if torch.cuda.device_count() > 0:
+            if torch is not None and torch.cuda.device_count() > 0:
                 devices = [d for d in devices if d != "cuda"]
         except Exception:
             pass
-        self._asr_device.addItems(devices)
         saved_dev = s.get("asr_device", self._config["asr"].get("device", "cuda"))
+        if s.get("asr_engine") == "crispasr" and not any(d.startswith(saved_dev) for d in devices):
+            devices.insert(0, saved_dev)
+        self._asr_device.addItems(devices)
         for i in range(self._asr_device.count()):
             if self._asr_device.itemText(i).startswith(saved_dev):
                 self._asr_device.setCurrentIndex(i)
                 break
-        asr_layout.addWidget(QLabel(t("label_device")), 2, 0)
+        self._asr_device_label = QLabel(t("label_device"))
+        asr_layout.addWidget(self._asr_device_label, 2, 0)
         asr_layout.addWidget(self._asr_device, 2, 1)
         self._asr_device.currentIndexChanged.connect(self._auto_save)
 
@@ -407,11 +408,6 @@ class ControlPanel(QWidget):
         self._whisper_dl_btn.clicked.connect(self._download_whisper)
         whisper_layout.addWidget(self._whisper_dl_btn)
         layout.addWidget(self._whisper_group)
-        self._whisper_group.setVisible(engine_idx == 0)
-        self._asr_engine.currentIndexChanged.connect(
-            self._on_engine_changed_whisper_vis
-        )
-        self._on_engine_changed_whisper_vis(engine_idx)
         self._update_whisper_size_label()
 
         # Remote ASR server URL — only visible when engine is Remote Whisper
@@ -425,7 +421,19 @@ class ControlPanel(QWidget):
         self._remote_url_edit.editingFinished.connect(self._auto_save)
         remote_layout.addWidget(self._remote_url_edit, 1)
         layout.addWidget(self._remote_group)
-        self._remote_group.setVisible(engine_idx == 3)
+
+        self._crispasr_group = QGroupBox(t("group_crispasr_server"))
+        crispasr_layout = QGridLayout(self._crispasr_group)
+        self._crispasr_default_url = self._config["asr"].get("crispasr_url") or DEFAULT_CRISPASR_URL
+        self._crispasr_url_edit = QLineEdit(s.get("crispasr_url") or self._crispasr_default_url)
+        self._crispasr_url_edit.setPlaceholderText(self._crispasr_default_url)
+        self._crispasr_url_edit.editingFinished.connect(self._auto_save)
+        crispasr_layout.addWidget(QLabel(t("crispasr_websocket_url")), 0, 0)
+        crispasr_layout.addWidget(self._crispasr_url_edit, 0, 1)
+        crispasr_hint = QLabel(t("crispasr_server_hint"))
+        crispasr_hint.setWordWrap(True)
+        crispasr_layout.addWidget(crispasr_hint, 1, 0, 1, 2)
+        layout.addWidget(self._crispasr_group)
 
         mode_group = QGroupBox(t("group_vad_mode"))
         mode_layout = QVBoxLayout(mode_group)
@@ -482,7 +490,9 @@ class ControlPanel(QWidget):
         self._max_speech = QDoubleSpinBox()
         self._max_speech.setRange(2.0, 30.0)
         self._max_speech.setSingleStep(1.0)
-        self._max_speech.setValue(s.get("max_speech_duration", 6.0))
+        self._max_speech.setValue(
+            s.get("max_speech_duration", self._config["asr"]["max_speech_duration"])
+        )
         self._max_speech.setSuffix(" s")
         self._max_speech.valueChanged.connect(self._on_timing_changed)
         self._max_speech.valueChanged.connect(self._auto_save)
@@ -503,13 +513,16 @@ class ControlPanel(QWidget):
         self._silence_duration.valueChanged.connect(self._on_timing_changed)
         self._silence_duration.valueChanged.connect(self._auto_save)
 
-        timing_layout.addWidget(QLabel(t("label_min_speech")), 0, 0)
+        min_speech_label = QLabel(t("label_min_speech"))
+        timing_layout.addWidget(min_speech_label, 0, 0)
         timing_layout.addWidget(self._min_speech, 0, 1)
         timing_layout.addWidget(QLabel(t("label_max_speech")), 1, 0)
         timing_layout.addWidget(self._max_speech, 1, 1)
-        timing_layout.addWidget(QLabel(t("label_silence")), 2, 0)
+        silence_label = QLabel(t("label_silence"))
+        timing_layout.addWidget(silence_label, 2, 0)
         timing_layout.addWidget(self._silence_mode, 2, 1)
-        timing_layout.addWidget(QLabel(t("label_silence_dur")), 3, 0)
+        silence_duration_label = QLabel(t("label_silence_dur"))
+        timing_layout.addWidget(silence_duration_label, 3, 0)
         timing_layout.addWidget(self._silence_duration, 3, 1)
 
         from PyQt6.QtWidgets import QCheckBox
@@ -539,11 +552,20 @@ class ControlPanel(QWidget):
             self._interim_interval_spin.setEnabled(self._incremental_asr_cb.isChecked() or self._live_preview_cb.isChecked())
         self._incremental_asr_cb.toggled.connect(enable_interval)
         self._live_preview_cb.toggled.connect(enable_interval)
-        timing_layout.addWidget(QLabel(t("label_interim_interval")), 5, 0)
+        interim_interval_label = QLabel(t("label_interim_interval"))
+        timing_layout.addWidget(interim_interval_label, 5, 0)
         timing_layout.addWidget(self._interim_interval_spin, 5, 1)
 
         layout.addWidget(timing_group)
 
+        self._local_vad_widgets = (
+            mode_group, silero_group, energy_group,
+            min_speech_label, self._min_speech, silence_label, self._silence_mode,
+            silence_duration_label, self._silence_duration, self._incremental_asr_cb,
+            self._live_preview_cb, interim_interval_label, self._interim_interval_spin,
+        )
+        self._asr_engine.currentIndexChanged.connect(self._update_engine_controls)
+        self._update_engine_controls()
         layout.addStretch()
         return widget
 
@@ -1131,25 +1153,28 @@ class ControlPanel(QWidget):
         """Get the language code from the ASR language combo (stored as userData)."""
         return self._asr_lang.currentData() or "auto"
 
-    def _on_engine_changed_whisper_vis(self, index):
-        self._whisper_group.setVisible(index == 0)
-        is_funasr = index == 1
-        if hasattr(self, "_funasr_model_combo"):
-            self._funasr_model_label.setVisible(is_funasr)
-            self._funasr_model_combo.setVisible(is_funasr)
-        if hasattr(self, "_whisper_pad_seconds"):
-            is_whisper = index == 0
-            self._whisper_pad_label.setVisible(is_whisper)
-            self._whisper_pad_seconds.setVisible(is_whisper)
-        if hasattr(self, "_sensevoice_pad_seconds"):
-            show_funasr_pad = is_funasr and funasr_supports_padding(
-                self._selected_funasr_model()
-            )
-            self._sensevoice_pad_label.setVisible(show_funasr_pad)
-            self._sensevoice_pad_seconds.setVisible(show_funasr_pad)
-        if hasattr(self, "_remote_group"):
-            self._remote_group.setVisible(index == 3)
-        # Resize window to fit content after whisper group visibility change
+    def _update_engine_controls(self):
+        engine = self._asr_engine.currentData()
+        is_whisper = engine == "whisper"
+        is_funasr = engine == "funasr"
+        is_crispasr = engine == "crispasr"
+        self._whisper_group.setVisible(is_whisper)
+        self._whisper_pad_label.setVisible(is_whisper)
+        self._whisper_pad_seconds.setVisible(is_whisper)
+        self._funasr_model_label.setVisible(is_funasr)
+        self._funasr_model_combo.setVisible(is_funasr)
+        show_funasr_pad = is_funasr and funasr_supports_padding(self._selected_funasr_model())
+        self._sensevoice_pad_label.setVisible(show_funasr_pad)
+        self._sensevoice_pad_seconds.setVisible(show_funasr_pad)
+        self._remote_group.setVisible(engine == "remote-whisper")
+        self._crispasr_group.setVisible(is_crispasr)
+        self._crispasr_language.setVisible(is_crispasr)
+        self._asr_lang.setVisible(not is_crispasr)
+        self._asr_device_label.setVisible(not is_crispasr)
+        self._asr_device.setVisible(not is_crispasr)
+        for widget in self._local_vad_widgets:
+            widget.setVisible(not is_crispasr)
+        self._max_speech.setToolTip(t("crispasr_max_speech_hint") if is_crispasr else "")
         QTimer.singleShot(0, self._fit_height)
 
     def _selected_funasr_model(self) -> str:
@@ -1158,7 +1183,7 @@ class ControlPanel(QWidget):
 
     def _on_funasr_model_changed(self):
         self._current_settings["funasr_model"] = self._selected_funasr_model()
-        self._on_engine_changed_whisper_vis(self._asr_engine.currentIndex())
+        self._update_engine_controls()
         self._auto_save()
 
     def _selected_whisper_model(self) -> str:
@@ -1428,6 +1453,33 @@ class ControlPanel(QWidget):
             self._mic_device.setCurrentIndex(0)
             self._mic_device.blockSignals(blocked)
 
+    def _on_engine_selected(self):
+        old_engine = self._current_settings.get("asr_engine", "funasr")
+        new_engine = self._asr_engine.currentData()
+        if engine_mode(old_engine) == engine_mode(new_engine):
+            self._auto_save()
+            return
+
+        # Restore the committed engine before any autosave or nested dialog event.
+        old_index = self._asr_engine.findData(old_engine)
+        blocked = self._asr_engine.blockSignals(True)
+        self._asr_engine.setCurrentIndex(old_index)
+        self._asr_engine.blockSignals(blocked)
+        # Persist pending unrelated controls using the old engine, without activating the target.
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._do_auto_save()
+        mode = engine_mode(new_engine)
+        answer = QMessageBox.question(
+            self, t("dependency_mode_title"),
+            t("dependency_mode_" + mode),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            _save_settings(self._current_settings)
+            self.dependency_mode_change_requested.emit(new_engine)
+
     def _auto_save(self):
         self._save_timer.start()
 
@@ -1466,14 +1518,9 @@ class ControlPanel(QWidget):
 
     def _apply_settings(self):
         self._current_settings["asr_language"] = self._get_asr_lang_code()
-        engine_map = {
-            0: "whisper",
-            1: "funasr",
-            2: "anime-whisper",
-            3: "remote-whisper",
-        }
-        self._current_settings["asr_engine"] = engine_map.get(
-            self._asr_engine.currentIndex(), "whisper"
+        self._current_settings["asr_engine"] = self._asr_engine.currentData()
+        self._current_settings["crispasr_url"] = (
+            self._crispasr_url_edit.text().strip() or self._crispasr_default_url
         )
         self._current_settings["funasr_model"] = self._selected_funasr_model()
         if hasattr(self, "_remote_url_edit"):

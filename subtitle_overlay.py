@@ -1,5 +1,6 @@
 import ctypes
 import os
+import sys
 
 import psutil
 from i18n import t, LANGUAGES
@@ -432,11 +433,11 @@ class MonitorBar(QWidget):
         self._rms_bar.setStyleSheet(_BAR_CSS_TPL.format(color="#4ec9b0"))
         row1.addWidget(self._rms_bar)
 
-        vad_lbl = QLabel("VAD:")
-        vad_lbl.setFixedWidth(26)
-        vad_lbl.setFont(QFont("Consolas", 8))
-        vad_lbl.setStyleSheet("color: #888; background: transparent;")
-        row1.addWidget(vad_lbl)
+        self._vad_label = QLabel("VAD:")
+        self._vad_label.setFixedWidth(26)
+        self._vad_label.setFont(QFont("Consolas", 8))
+        self._vad_label.setStyleSheet("color: #888; background: transparent;")
+        row1.addWidget(self._vad_label)
 
         self._vad_bar = QProgressBar()
         self._vad_bar.setRange(0, 100)
@@ -473,9 +474,22 @@ class MonitorBar(QWidget):
         self._update_system()
         self._refresh_stats()
 
-    def update_audio(self, rms: float, vad: float, mic_rms=None):
+    def update_audio(self, rms: float, vad: float | str | None, mic_rms=None):
         self._rms_bar.setValue(min(100, int(rms * 500)))
-        self._vad_bar.setValue(min(100, int(vad * 100)))
+        show_vad = vad is not None
+        if self._vad_bar.isHidden() == show_vad:
+            self._vad_label.setVisible(show_vad)
+            self._vad_bar.setVisible(show_vad)
+        if show_vad:
+            vad_format = vad if isinstance(vad, str) else "%v%"
+            if self._vad_bar.format() != vad_format:
+                self._vad_bar.setFormat(vad_format)
+                style = _BAR_CSS_TPL.format(color="#dcdcaa")
+                if vad_format == "SPEECH":
+                    style += "QProgressBar { color: #222; }"
+                self._vad_bar.setStyleSheet(style)
+            value = (100 if vad == "SPEECH" else 0) if isinstance(vad, str) else min(100, int(vad * 100))
+            self._vad_bar.setValue(value)
         mic_active = mic_rms is not None
         if self._mic_lbl.isVisible() != mic_active:
             self._mic_lbl.setVisible(mic_active)
@@ -504,9 +518,8 @@ class MonitorBar(QWidget):
         except Exception:
             pass
         try:
-            import torch
-
-            if torch.cuda.is_available():
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_available():
                 alloc = torch.cuda.memory_allocated() / 1024 / 1024
                 self._gpu_text = f"{alloc:.0f}MB"
             else:
@@ -892,7 +905,7 @@ class SubtitleOverlay(QWidget):
     caption_signal = pyqtSignal(int, int, int, str, object, bool, int)
     reset_preview_signal = pyqtSignal(int)
     # Monitor signals (thread-safe)
-    update_monitor_signal = pyqtSignal(float, float, object)
+    update_monitor_signal = pyqtSignal(float, object, object)
     update_stats_signal = pyqtSignal(int, int, int, int, float)
     update_asr_device_signal = pyqtSignal(str)
 
@@ -1142,8 +1155,8 @@ class SubtitleOverlay(QWidget):
     def set_subtitle_checked(self, checked: bool):
         self._handle.set_subtitle_checked(checked)
 
-    @pyqtSlot(float, float, object)
-    def _on_update_monitor(self, rms: float, vad_conf: float, mic_rms):
+    @pyqtSlot(float, object, object)
+    def _on_update_monitor(self, rms: float, vad_conf: float | str | None, mic_rms):
         self._monitor.update_audio(rms, vad_conf, mic_rms)
 
     @pyqtSlot(int, int, int, int, float)
@@ -1363,6 +1376,9 @@ class SubtitleOverlay(QWidget):
 
     def set_source_language(self, lang: str):
         self._handle.set_source_language(lang)
+
+    def set_source_language_editable(self, editable: bool):
+        self._handle._source_lang.setEnabled(editable)
 
     def set_models(self, models: list, active_index: int = 0):
         self._handle.set_models(models, active_index)

@@ -17,6 +17,7 @@ from pathlib import Path
 from datetime import datetime
 
 from model_manager import (
+    DEFAULT_CRISPASR_URL,
     DEFAULT_FUNASR_MODEL,
     apply_cache_env,
     funasr_display_name,
@@ -38,7 +39,12 @@ apply_cache_env()
 import os
 
 # torch must be imported before PyQt6 to avoid DLL conflicts on Windows
-import torch  # noqa: F401
+from dependency_mode import startup_engine, launch_mode_switch
+
+torch = None
+if startup_engine() != "crispasr":
+    import torch
+    torch.set_num_threads(1)
 
 from audio_capture import AudioCapture
 from vad_processor import VADProcessor
@@ -104,6 +110,7 @@ def setup_logging():
         "funasr",
         "modelscope",
         "onnxruntime",
+        "websockets",
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -202,6 +209,7 @@ class LiveTranslateApp:
         self._asr_restart_count = 0
         self._asr_restart_max = 3
         self._asr_generation = 0
+        self._crispasr_audio_revision = None
         self._asr_recycling = False
         # Proactively recycle the worker once its RSS grows this far past the
         # post-load baseline, to bound native-side (FunASR/CTranslate2) leaks that
@@ -288,17 +296,22 @@ class LiveTranslateApp:
             self._overlay.set_models(models, active_idx)
 
     def _on_settings_changed(self, settings):
+        engine_type = settings.get(
+            "asr_engine", self._asr_type or self._config["asr"].get("asr_engine", "funasr")
+        )
+        crispasr = engine_type == "crispasr"
         signature = tuple(settings.get(k) for k in (
             "live_preview", "asr_language", "asr_engine", "asr_device",
             "funasr_model", "whisper_model_size", "audio_device", "mic_device",
             "target_language", "system_prompt", "hub",
-            "sensevoice_pad_seconds", "whisper_pad_seconds"))
+            "sensevoice_pad_seconds", "whisper_pad_seconds", "crispasr_url"))
         if self._preview_settings is not None and signature != self._preview_settings:
             self._invalidate_preview()
         self._preview_settings = signature
-        self._live_preview = bool(settings.get("live_preview", False))
+        self._live_preview = not crispasr and bool(settings.get("live_preview", False))
         self._asr_queue.maxsize = 0 if self._live_preview else 16
-        self._vad.update_settings(settings)
+        if not crispasr:
+            self._vad.update_settings(settings)
         if "style" in settings and self._overlay:
             self._overlay.apply_style(settings["style"])
         if "asr_language" in settings:
@@ -307,33 +320,24 @@ class LiveTranslateApp:
             self._set_asr_padding("funasr", settings["sensevoice_pad_seconds"])
         if "whisper_pad_seconds" in settings:
             self._set_asr_padding("whisper", settings["whisper_pad_seconds"])
-        if any(
-            key in settings
-            for key in (
-                "asr_engine",
-                "asr_device",
-                "whisper_model_size",
-                "funasr_model",
-                "hub",
-            )
-        ):
-            self._switch_asr_engine(
-                settings.get(
-                    "asr_engine",
-                    self._asr_type or self._config["asr"].get("asr_engine", "funasr"),
-                )
-            )
         if "audio_device" in settings:
             old_device = self._audio._device_name
             self._audio.set_device(settings["audio_device"])
-            if old_device != settings.get("audio_device"):
-                self._vad.flush()
-                self._vad._reset()
+            if old_device != settings["audio_device"] and not crispasr:
+                with self._vad_lock:
+                    self._vad._reset()
                 if self._overlay:
                     self._overlay.update_monitor(0.0, 0.0)
         if "mic_device" in settings:
             self._audio.set_mic_device(settings["mic_device"])
-        if "incremental_asr" in settings:
+        if any(key in settings for key in (
+            "asr_engine", "asr_device", "whisper_model_size", "funasr_model", "hub",
+            "remote_asr_url", "crispasr_url", "max_speech_duration",
+        )):
+            self._switch_asr_engine(engine_type, settings)
+        if crispasr:
+            self._incremental_enabled = False
+        elif "incremental_asr" in settings:
             self._incremental_enabled = settings["incremental_asr"]
         if "interim_interval" in settings:
             self._interim_interval = settings["interim_interval"]
@@ -437,9 +441,16 @@ class LiveTranslateApp:
                 self._asr_restart_state["config"].update(kwargs)
 
     def _load_engine_client(self, config: dict):
-        """Build the ASR backend for a worker config. Local engines run in an isolated
-        worker subprocess (ASRClient); remote-whisper is a thin in-process HTTP client
-        that needs no subprocess isolation (no native deps, no GPU model to load)."""
+        """Build a remote client or an isolated worker for a local engine."""
+        if config.get("engine_type") == "crispasr":
+            from asr_crispasr import CrispASREngine, SAMPLE_RATE
+
+            if self._config["audio"]["sample_rate"] != SAMPLE_RATE:
+                raise ValueError("CrispASR requires audio.sample_rate to be 16000")
+            return CrispASREngine(
+                config["crispasr_url"], config["max_speech_duration"],
+                self._on_crispasr_result, self._on_crispasr_connection,
+            )
         if config.get("engine_type") == "remote-whisper":
             from asr_remote import RemoteASREngine
 
@@ -450,6 +461,36 @@ class LiveTranslateApp:
                 engine.set_language(language)
             return engine
         return self._load_asr_client(config)
+
+    def _start_crispasr_session(self):
+        with self._asr_lock:
+            if self._asr_type != "crispasr" or not self._running or self._paused:
+                return
+            self._asr_generation += 1
+            self._crispasr_audio_revision = self._audio.source_revision
+            if self._overlay:
+                self._overlay.update_asr_device(t("crispasr_connecting"))
+                self._overlay.update_monitor(0.0, None)
+            self._asr.start(self._asr_generation)
+
+    def _on_crispasr_connection(self, generation, connected):
+        with self._asr_lock:
+            if self._overlay and self._is_current_crispasr_session(generation):
+                label = "crispasr_connected" if connected else "crispasr_disconnected"
+                self._overlay.update_asr_device(t(label))
+
+    def _is_current_crispasr_session(self, generation):
+        return (
+            self._asr_type == "crispasr"
+            and generation == self._asr_generation
+            and not self._paused
+            and self._crispasr_audio_revision == self._audio.source_revision
+        )
+
+    def _on_crispasr_result(self, generation, text, asr_ms):
+        with self._asr_lock:
+            if self._is_current_crispasr_session(generation):
+                self._enqueue_asr("crispasr_final", (generation, text, asr_ms))
 
     def _load_asr_client(self, worker_config: dict) -> ASRClient:
         # request_timeout bounds how long a hung worker can stall the realtime path
@@ -517,8 +558,7 @@ class LiveTranslateApp:
         self._input_price = model_config.get("input_price", 0)
         self._output_price = model_config.get("output_price", 0)
 
-    def _switch_asr_engine(self, engine_type: str):
-        settings = self._panel.get_settings() if self._panel else {}
+    def _switch_asr_engine(self, engine_type: str, settings: dict):
         engine_type, funasr_model = normalize_asr_engine_selection(
             engine_type, settings.get("funasr_model", self._funasr_model_key)
         )
@@ -545,6 +585,14 @@ class LiveTranslateApp:
             "remote_asr_url",
             self._config["asr"].get("remote_asr_url", "http://127.0.0.1:8765"),
         )
+        crispasr_url = (
+            settings.get("crispasr_url")
+            or self._config["asr"].get("crispasr_url")
+            or DEFAULT_CRISPASR_URL
+        )
+        max_speech_duration = settings.get(
+            "max_speech_duration", self._config["asr"]["max_speech_duration"]
+        )
 
         compute = self._config["asr"]["compute_type"]
         if engine_type == "whisper":
@@ -557,6 +605,8 @@ class LiveTranslateApp:
         else:
             signature_model = engine_type
         signature = (engine_type, signature_model, device, hub, compute)
+        if engine_type == "crispasr":
+            signature = (engine_type, crispasr_url)
 
         with self._asr_lock:
             current_asr = self._asr
@@ -566,6 +616,11 @@ class LiveTranslateApp:
                 and current_asr.status == "ready"
             )
             if current_ready and self._asr_signature == signature:
+                if engine_type == "crispasr":
+                    current_asr.set_max_speech_duration(max_speech_duration)
+                    self._asr_config["max_speech_duration"] = max_speech_duration
+                    if self._crispasr_audio_revision != self._audio.source_revision:
+                        self._start_crispasr_session()
                 return
             if not current_ready:
                 self._asr_ready = False
@@ -578,8 +633,6 @@ class LiveTranslateApp:
         self._last_interim_samples = 0
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
-        self._vad.flush()
-        self._vad._reset()
 
         cached = is_asr_cached(engine_type, cache_model_key, hub)
         display_name = ASR_DISPLAY_NAMES.get(engine_type, engine_type)
@@ -623,6 +676,8 @@ class LiveTranslateApp:
             "download_root": str((MODELS_DIR / "huggingface" / "hub").resolve()),
             "display_name": display_name,
             "remote_asr_url": remote_asr_url,
+            "crispasr_url": crispasr_url,
+            "max_speech_duration": max_speech_duration,
         }
         target_state = {
             "type": engine_type,
@@ -637,7 +692,8 @@ class LiveTranslateApp:
             "config": worker_config,
             "display_name": display_name,
             "device_label": (
-                remote_asr_url if engine_type == "remote-whisper" else device
+                crispasr_url if engine_type == "crispasr"
+                else remote_asr_url if engine_type == "remote-whisper" else device
             ),
         }
 
@@ -668,7 +724,8 @@ class LiveTranslateApp:
                 "config": old_config,
                 "display_name": (old_config or {}).get("display_name"),
                 "device_label": (
-                    (old_config or {}).get("remote_asr_url")
+                    (old_config or {}).get("crispasr_url") if self._asr_type == "crispasr"
+                    else (old_config or {}).get("remote_asr_url")
                     if self._asr_type == "remote-whisper"
                     else self._asr_device
                 ),
@@ -682,6 +739,15 @@ class LiveTranslateApp:
             self._asr_restart_state = None
             self._asr_worker_baseline_mb = None
             self._asr_generation += 1
+
+        with self._vad_lock:
+            self._vad._reset()
+        if "crispasr" in (engine_type, old_state["type"]):
+            while not self._asr_queue.empty():
+                try:
+                    self._asr_queue.get_nowait()
+                except queue.Empty:
+                    break
 
         dlg = _ModelLoadDialog(
             t("loading_model").format(name=display_name), parent=parent
@@ -757,6 +823,9 @@ class LiveTranslateApp:
                 self._overlay.update_asr_device(
                     f"{display_name} [{target_state['device_label']}]"
                 )
+                self._overlay.update_monitor(0.0, None if engine_type == "crispasr" else 0.0)
+            if engine_type == "crispasr":
+                self._start_crispasr_session()
             log.info(f"ASR worker ready: {engine_type} on {device}")
             return
 
@@ -767,6 +836,9 @@ class LiveTranslateApp:
                 self._overlay.update_asr_device(
                     f"{restored_name} [{old_state.get('device_label', old_state['device'])}]"
                 )
+                self._overlay.update_monitor(0.0, None if old_state["type"] == "crispasr" else 0.0)
+            if old_state["type"] == "crispasr":
+                self._start_crispasr_session()
             QMessageBox.warning(
                 parent,
                 t("error_title"),
@@ -816,7 +888,7 @@ class LiveTranslateApp:
         gpu_alloc_mb = 0.0
         gpu_reserved_mb = 0.0
         try:
-            if torch.cuda.is_available():
+            if torch is not None and torch.cuda.is_available():
                 gpu_alloc_mb = torch.cuda.memory_allocated() / 1024 / 1024
                 gpu_reserved_mb = torch.cuda.memory_reserved() / 1024 / 1024
         except Exception:
@@ -852,7 +924,7 @@ class LiveTranslateApp:
     def _release_memory_caches(self):
         gc.collect()
         try:
-            if torch.cuda.is_available():
+            if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:
             pass
@@ -865,7 +937,7 @@ class LiveTranslateApp:
         # would freeze the Qt thread on every settings change. ASRClient serializes
         # its own pipe access, and only this (single) ASR thread calls transcribe.
         with self._asr_lock:
-            if not self._asr_ready or self._asr is None:
+            if not self._asr_ready or self._asr is None or self._asr_type == "crispasr":
                 return None, 0.0
             client = self._asr
             asr_type = self._asr_type
@@ -894,9 +966,10 @@ class LiveTranslateApp:
             self._log_mem_after_asr(f"{kind}:error", audio_seconds, asr_ms)
             raise
         with self._asr_lock:
-            if self._asr is client:
-                self._asr_error_count = 0
-                self._asr_restart_count = 0
+            if self._asr is not client:
+                return None, 0.0
+            self._asr_error_count = 0
+            self._asr_restart_count = 0
         asr_ms = (time.perf_counter() - asr_start) * 1000
         self._log_mem_after_asr(kind, audio_seconds, asr_ms)
         return result, asr_ms
@@ -1194,6 +1267,7 @@ class LiveTranslateApp:
         self._running = True
         self._paused = False
         self._audio.start()
+        self._start_crispasr_session()
         self._capture_thread = threading.Thread(
             target=self._capture_loop, daemon=True
         )
@@ -1221,6 +1295,13 @@ class LiveTranslateApp:
         if self._capture_thread:
             self._capture_thread.join(timeout=3)
             self._capture_thread = None
+        crispasr = self._asr if self._asr_type == "crispasr" else None
+        if crispasr is not None and self._overlay:
+            self._overlay.update_monitor(0.0, None)
+        if crispasr is not None and self._is_current_crispasr_session(self._asr_generation):
+            while (item := self._audio.get_audio(timeout=0)) is not None:
+                crispasr.feed_audio(item[0])
+            crispasr.finish()
         if isinstance(self._asr_queue, PreviewQueue):
             self._asr_queue.discard_preview()
         self._asr_queue.put(None)
@@ -1229,19 +1310,16 @@ class LiveTranslateApp:
             if self._asr_thread.is_alive():
                 log.warning("ASR thread still running after timeout, proceeding with cleanup")
             self._asr_thread = None
-        # Flush remaining VAD buffer after pipeline threads are done
-        if self._live_preview:
-            remaining = self._vad.flush()
+        if crispasr is None:
+            force_flush = self._interim_active and not self._live_preview
+            remaining = self._vad.force_flush() if force_flush else self._vad.flush()
             if remaining is not None and self._asr_ready:
-                self._process_preview_audio(self._preview.frame(remaining, final=True))
-        elif self._interim_active:
-            remaining = self._vad.force_flush()
-            if remaining is not None and self._asr_ready:
-                self._process_interim_final(remaining)
-        else:
-            remaining = self._vad.flush()
-            if remaining is not None and self._asr_ready:
-                self._process_segment(remaining)
+                if self._live_preview:
+                    self._process_preview_audio(self._preview.frame(remaining, final=True))
+                elif self._interim_active:
+                    self._process_interim_final(remaining)
+                else:
+                    self._process_segment(remaining)
         self._interim_active = False
         self._interim_pending = ""
         self._last_interim_samples = 0
@@ -1268,7 +1346,12 @@ class LiveTranslateApp:
         log.info("Pipeline stopped")
 
     def pause(self):
-        self._paused = True
+        with self._asr_lock:
+            self._paused = True
+            crispasr = self._asr_type == "crispasr"
+            if crispasr:
+                self._asr_generation += 1
+                self._asr.suspend()
         self._invalidate_preview()
         self._interim_active = False
         self._interim_pending = ""
@@ -1276,11 +1359,17 @@ class LiveTranslateApp:
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
         if self._overlay:
-            self._overlay.update_monitor(0.0, 0.0)
+            self._overlay.update_monitor(0.0, None if crispasr else 0.0)
         log.info("Pipeline paused")
 
     def resume(self):
-        self._paused = False
+        with self._asr_lock:
+            if not self._paused:
+                return
+            if self._asr_type == "crispasr":
+                self._audio.discard_pending_audio()
+            self._paused = False
+            self._start_crispasr_session()
         log.info("Pipeline resumed")
 
     def _process_segment(self, speech_segment):
@@ -1621,14 +1710,16 @@ class LiveTranslateApp:
         log.info(f"Interim ASR: committed {len(complete)} sentence(s), trimmed {trim_samples / 16000:.2f}s")
         return True
 
-    def _process_segment_text(self, text: str, source_lang: str, asr_ms: float = 0):
-        """Output a text result (from interim or final) — similar to _process_segment but skips ASR."""
+    def _process_segment_text(
+        self, text: str, source_lang: str, asr_ms: float = 0, *, crispasr=False
+    ):
+        """Send an already transcribed result to the subtitle and translation pipeline."""
         original_text = text.strip()
         if not original_text or not any(c.isalnum() for c in original_text):
             return
 
         asr_lang_setting = self._panel.get_settings().get("asr_language", "auto") if self._panel else "auto"
-        if asr_lang_setting != "auto" and source_lang != asr_lang_setting:
+        if not crispasr and asr_lang_setting != "auto" and source_lang != asr_lang_setting:
             log.info(f"Language filter: expected '{asr_lang_setting}' but got '{source_lang}', discarding: {original_text[:60]}")
             return
 
@@ -1636,7 +1727,8 @@ class LiveTranslateApp:
         self._msg_id += 1
         msg_id = self._msg_id
         timestamp = datetime.now().strftime("%H:%M:%S")
-        log.info(f"ASR [{source_lang}] ({asr_ms:.0f}ms, interim): {original_text}")
+        result_kind = "CrispASR final" if crispasr else "interim"
+        log.info(f"ASR [{source_lang}] ({asr_ms:.0f}ms, {result_kind}): {original_text}")
 
         if self._overlay:
             self._overlay.add_message(msg_id, timestamp, original_text, source_lang, asr_ms)
@@ -1716,15 +1808,38 @@ class LiveTranslateApp:
         self._process_segment_text(original_text, result["language"], asr_ms)
 
     def _capture_loop(self):
+        sample_rate = self._config["audio"]["sample_rate"]
         silence_chunk = np.zeros(
-            int(
-                self._config["audio"]["sample_rate"]
-                * self._config["audio"]["chunk_duration"]
-            ),
+            int(sample_rate * self._config["audio"]["chunk_duration"]),
             dtype=np.float32,
         )
         while self._running:
-            item = self._audio.get_audio(timeout=1.0)
+            generation = self._asr_generation
+            crispasr = self._asr_type == "crispasr"
+            before_capture = time.monotonic()
+            item = self._audio.get_audio(timeout=0.1 if crispasr else 1.0)
+            if self._paused or generation != self._asr_generation:
+                continue
+            if crispasr:
+                if item is None:
+                    # Keep the server's audio clock moving through capture underruns.
+                    elapsed = min(0.2, time.monotonic() - before_capture)
+                    item = np.zeros(round(elapsed * sample_rate), dtype=np.float32), None
+                chunk, mic_rms = item
+                with self._asr_lock:
+                    if not self._running or self._paused or generation != self._asr_generation:
+                        continue
+                    if self._crispasr_audio_revision != self._audio.source_revision:
+                        self._start_crispasr_session()
+                        continue
+                    if len(chunk):
+                        self._asr.feed_audio(chunk)
+                    if self._overlay and len(chunk):
+                        rms = float(np.sqrt(np.mean(chunk**2)))
+                        self._overlay.update_monitor(rms, self._asr.vad_status, mic_rms)
+                continue
+            if not self._asr_ready:
+                continue
             if item is None:
                 if self._vad._is_speaking and not self._paused:
                     n = self._vad._get_effective_silence_limit() + 1
@@ -1798,7 +1913,7 @@ class LiveTranslateApp:
                 log.warning("ASR queue still full after drop, skipping segment")
 
     def _asr_loop(self):
-        while self._running or not self._asr_queue.empty():
+        while True:
             try:
                 item = self._asr_queue.get(timeout=1.0)
             except queue.Empty:
@@ -1816,6 +1931,14 @@ class LiveTranslateApp:
 
             seg_type, segment = item
 
+            if seg_type == "crispasr_final":
+                generation, text, asr_ms = segment
+                with self._asr_lock:
+                    if self._is_current_crispasr_session(generation):
+                        self._process_segment_text(text, "ja", asr_ms, crispasr=True)
+                continue
+            if self._asr_type == "crispasr":
+                continue
             if seg_type in ("preview", "preview_final"):
                 self._process_preview_audio(segment)
                 continue
@@ -1858,6 +1981,12 @@ def main():
     config["asr"].setdefault("funasr_model", DEFAULT_FUNASR_MODEL)
     saved = _load_saved_settings()
     migrate_funasr_settings(saved)
+    # A CrispASR-only install must never start a local engine or download its models.
+    if startup_engine() == "crispasr" and saved and saved.get("asr_engine") != "crispasr":
+        saved["asr_engine"] = "crispasr"
+        _save_settings(saved)
+    if startup_engine() == "crispasr":
+        config["asr"]["asr_engine"] = "crispasr"
 
     # Log actual effective config
     _asr_eng = (saved or {}).get("asr_engine", config["asr"].get("asr_engine", "funasr"))
@@ -1895,12 +2024,16 @@ def main():
     _app_icon = create_app_icon()
     app.setWindowIcon(_app_icon)
 
-    # First launch → setup wizard (hub + download) → configure translation API
+    # First launch → choose an engine → configure translation API
     if not SETTINGS_FILE.exists():
-        wizard = SetupWizardDialog()
-        if wizard.exec() != QDialog.DialogCode.Accepted:
-            sys.exit(0)
-        saved = _load_saved_settings()
+        if _asr_eng == "crispasr":
+            saved = {"asr_engine": "crispasr"}
+            _save_settings(saved)
+        else:
+            wizard = SetupWizardDialog()
+            if wizard.exec() != QDialog.DialogCode.Accepted:
+                sys.exit(0)
+            saved = _load_saved_settings()
         log.info("Setup wizard completed")
 
         # Prompt user to configure translation API
@@ -1909,7 +2042,7 @@ def main():
         info = QMessageBox(
             QMessageBox.Icon.Information,
             t("window_setup"),
-            t("setup_api_hint"),
+            t("setup_crispasr_api_hint" if saved.get("asr_engine") == "crispasr" else "setup_api_hint"),
         )
         info.exec()
 
@@ -1992,8 +2125,7 @@ def main():
         overlay.set_models(models, active_idx)
         target = panel.get_settings().get("target_language", "zh")
         overlay.set_target_language(target)
-        asr_lang = panel.get_settings().get("asr_language", "auto")
-        overlay.set_source_language(asr_lang)
+        _sync_asr_language_controls()
         style = panel.get_settings().get("style")
         if style:
             overlay.apply_style(style)
@@ -2361,13 +2493,18 @@ def main():
 
     asr_lang_menu.addMenu(asr_more_menu)
 
-    current_asr_lang = panel.get_settings().get("asr_language", "auto")
-    if current_asr_lang in _asr_lang_actions:
-        _asr_lang_actions[current_asr_lang].setChecked(True)
+    def _sync_asr_language_controls():
+        crispasr = panel._asr_engine.currentData() == "crispasr"
+        code = "ja" if crispasr else panel._get_asr_lang_code()
+        overlay.set_source_language(code)
+        overlay.set_source_language_editable(not crispasr)
+        asr_lang_menu.setEnabled(not crispasr)
+        if code in _asr_lang_actions:
+            _asr_lang_actions[code].setChecked(True)
 
     def _on_tray_asr_lang(code):
-        from control_panel import _save_settings
-
+        if panel._asr_engine.currentData() == "crispasr":
+            return
         live_trans._set_asr_language(code)
         settings = panel.get_settings()
         settings["asr_language"] = code
@@ -2379,6 +2516,7 @@ def main():
             panel._asr_lang.blockSignals(True)
             panel._asr_lang.setCurrentIndex(idx)
             panel._asr_lang.blockSignals(False)
+        _sync_asr_language_controls()
 
     menu.addMenu(asr_lang_menu)
     menu.addSeparator()
@@ -2404,6 +2542,20 @@ def main():
         live_trans.stop()
         app.quit()
 
+    def on_dependency_mode_change(engine):
+        try:
+            launch_mode_switch(engine)
+        except OSError as error:
+            QMessageBox.critical(panel, t("error_title"), str(error))
+            return
+        panel._save_timer.stop()
+        panel.setEnabled(False)
+        try:
+            on_quit()
+        finally:
+            app.quit()
+
+    panel.dependency_mode_change_requested.connect(on_dependency_mode_change)
     quit_action.triggered.connect(on_quit)
     menu.addAction(quit_action)
 
@@ -2411,18 +2563,10 @@ def main():
     overlay.settings_requested.connect(on_toggle_panel)
     overlay.target_language_changed.connect(live_trans._on_target_language_changed)
 
-    def _on_overlay_source_lang(code):
-        """Overlay source language combo → sync to panel + ASR engine + tray."""
-        _on_tray_asr_lang(code)
-        overlay.set_source_language(code)
-
-    def _on_panel_asr_lang_changed(_index):
-        """Panel ASR language combo → sync to overlay."""
-        code = panel._asr_lang.currentData() or "auto"
-        overlay.set_source_language(code)
-
-    overlay.source_language_changed.connect(_on_overlay_source_lang)
-    panel._asr_lang.currentIndexChanged.connect(_on_panel_asr_lang_changed)
+    overlay.source_language_changed.connect(_on_tray_asr_lang)
+    panel._asr_lang.currentIndexChanged.connect(_sync_asr_language_controls)
+    panel._asr_engine.currentIndexChanged.connect(_sync_asr_language_controls)
+    _sync_asr_language_controls()
     overlay.model_switch_requested.connect(on_overlay_model_switch)
     overlay.start_requested.connect(on_resume)
     overlay.stop_requested.connect(on_pause)

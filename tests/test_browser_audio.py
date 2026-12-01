@@ -84,6 +84,7 @@ def capture_fixture():
     capture.sample_rate = 16000
     capture.chunk_duration = .032
     capture.audio_queue = queue.Queue(maxsize=100)
+    capture.source_revision = 0
     return capture
 
 

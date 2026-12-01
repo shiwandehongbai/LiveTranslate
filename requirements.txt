@@ -34,6 +34,9 @@ silero-vad>=5.0
 modelscope>=1.20.0
 huggingface_hub>=0.20.0
 
+# Incremental ASR sentence splitting
+yasbd-lib>=0.15,<1.0
+
 # UI
 PyQt6>=6.5.0
 

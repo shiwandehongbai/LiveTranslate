@@ -21,7 +21,7 @@ $Tag   = if ($Version) { $Version } else { "$Stamp-$Sha" }
 $ZipPath = Join-Path $OutDir "LiveTranslate-portable-$Tag.zip"
 
 # Files only needed for the git-clone workflow; the portable zip ships its own launcher.
-$DropList = @("install.bat", "install.ps1", "update.bat", "start.bat",
+$DropList = @("update.bat", "start.bat",
               "build_release.ps1", "CLAUDE.md", "test_audio.py", ".gitignore", "screenshot")
 
 # ── 1. Clean staging ──
@@ -92,6 +92,13 @@ $Uv = Join-Path $Root "tools\uv.exe"
 $Ready = Join-Path $Root ".venv\.livetranslate-ready"
 $env:UV_LINK_MODE = "copy"
 
+Write-Host "  [1] Normal (all ASR engines)"
+Write-Host "  [2] CrispASR (client dependencies only)"
+do {
+    $choice = Read-Host "  Select installation mode [1]"
+} while ($choice -notin @("", "1", "2"))
+$Mode = if ($choice -eq "2") { "crispasr" } else { "normal" }
+
 # Keep every download inside the app folder instead of the system drive:
 # managed Python would default to %APPDATA%\uv, the wheel cache (several GB
 # with CUDA torch) to %LOCALAPPDATA%\uv, temp files to %TEMP% on C:.
@@ -140,10 +147,11 @@ function Enable-SystemProxy {
 Enable-SystemProxy
 
 Write-Host "Creating virtual environment with Python 3.12..." -ForegroundColor Cyan
-& $Uv venv --python 3.12 --managed-python --allow-existing .venv
+& $Uv venv --python 3.12 --managed-python --allow-existing --seed .venv
 if ($LASTEXITCODE -ne 0) { Write-Host "Failed to create venv" -ForegroundColor Red; exit 1 }
 $Py = ".venv\Scripts\python.exe"
 
+if ($Mode -eq "normal") {
 # Blackwell (sm_120+) needs cu128; older NVIDIA uses cu126; no GPU falls back to CPU
 $Index = "https://download.pytorch.org/whl/cpu"
 try {
@@ -161,17 +169,17 @@ Write-Host "Installing PyTorch (this may take a while)..." -ForegroundColor Cyan
 & $Uv pip install --python $Py torch torchaudio --index-url $Index
 if ($LASTEXITCODE -ne 0) { Write-Host "PyTorch install failed" -ForegroundColor Red; exit 1 }
 
-Write-Host "Installing dependencies..." -ForegroundColor Cyan
-& $Uv pip install --python $Py -r requirements.txt
+    & $Uv pip install --python $Py -r requirements.txt
+} else {
+    Write-Host "Skipping GPU detection and PyTorch (CrispASR mode)" -ForegroundColor Cyan
+    & $Uv pip install --python $Py -r requirements-crispasr.txt
+}
 if ($LASTEXITCODE -ne 0) { Write-Host "Dependency install failed" -ForegroundColor Red; exit 1 }
-
-& $Uv pip install --python $Py "yasbd-lib>=0.15,<1.0"
-if ($LASTEXITCODE -ne 0) { Write-Host "yasbd-lib install failed" -ForegroundColor Red; exit 1 }
 
 & $Uv pip check --python $Py
 if ($LASTEXITCODE -ne 0) { Write-Host "Installed dependencies are inconsistent" -ForegroundColor Red; exit 1 }
 
-Set-Content -LiteralPath $Ready -Value (Get-Date -Format o) -Encoding ascii
+Set-Content -LiteralPath $Ready -Value $Mode -Encoding ascii
 
 # The wheel cache and temp files are only needed during setup; drop them so
 # the app folder does not keep a second copy of every downloaded wheel.

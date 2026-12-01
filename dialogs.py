@@ -167,7 +167,7 @@ class _ModelLoadDialog(QDialog):
 
 
 class SetupWizardDialog(QDialog):
-    """First-launch wizard: choose hub, download models."""
+    """First-launch wizard for local model downloads or an external CrispASR server."""
 
     _log_signal = pyqtSignal(str)
 
@@ -224,6 +224,9 @@ class SetupWizardDialog(QDialog):
         self._download_btn = QPushButton(t("btn_start_download"))
         self._download_btn.clicked.connect(self._start_download)
         layout.addWidget(self._download_btn)
+        self._crispasr_btn = QPushButton(t("setup_use_crispasr"))
+        self._crispasr_btn.clicked.connect(self._use_crispasr)
+        layout.addWidget(self._crispasr_btn)
 
         self._log_view = QTextEdit()
         self._log_view.setReadOnly(True)
@@ -284,10 +287,18 @@ class SetupWizardDialog(QDialog):
             self._log_view.verticalScrollBar().maximum()
         )
 
+    def _use_crispasr(self):
+        from control_panel import _save_settings
+
+        self._auto_timer.stop()
+        _save_settings({"asr_engine": "crispasr"})
+        self.accept()
+
     def _start_download(self):
         self._auto_timer.stop()
         self._download_btn.setText(t("btn_start_download"))
         self._download_btn.setEnabled(False)
+        self._crispasr_btn.setEnabled(False)
         self._hub_combo.setEnabled(False)
         self._proxy_mode.setEnabled(False)
         self._proxy_url.setEnabled(False)
@@ -329,6 +340,7 @@ class SetupWizardDialog(QDialog):
         if self._error:
             self._append_log(f"\n{t('download_failed').format(error=self._error)}")
             self._download_btn.setEnabled(True)
+            self._crispasr_btn.setEnabled(True)
             self._download_btn.setText(t("btn_retry"))
             self._hub_combo.setEnabled(True)
             self._proxy_mode.setEnabled(True)

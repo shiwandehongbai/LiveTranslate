@@ -63,6 +63,7 @@ class AudioCapture:
         self.sample_rate = sample_rate
         self.chunk_duration = chunk_duration
         self.audio_queue = queue.Queue(maxsize=100)
+        self.source_revision = 0
         self._stream = None
         self._running = False
         self._device_name = device
@@ -238,9 +239,12 @@ class AudioCapture:
         if device_name == self._mic_device_name:
             return
         log.info(f"Mic device changed: {self._mic_device_name} -> {device_name}")
-        self._mic_device_name = device_name
-        if self._running:
-            self._mic_restart_event.set()
+        with self._lock:
+            self._mic_device_name = device_name
+            self.source_revision += 1
+            self.discard_pending_audio()
+            if self._running:
+                self._mic_restart_event.set()
 
     def set_device(self, device_name):
         """Change capture device at runtime. None = system default, '__disabled__' = off."""
@@ -250,13 +254,17 @@ class AudioCapture:
         with self._lock:
             self._device_name = device_name
             self._loopback_disabled = device_name == "__disabled__"
-            while not self.audio_queue.empty():
-                try:
-                    self.audio_queue.get_nowait()
-                except queue.Empty:
-                    break
+            self.source_revision += 1
+            self.discard_pending_audio()
             if self._running:
                 self._restart_event.set()
+
+    def discard_pending_audio(self):
+        while True:
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                return
 
     def _resample_to_mono(self, data, native_channels, native_rate):
         """Convert raw bytes to mono float32 at self.sample_rate."""
@@ -274,9 +282,12 @@ class AudioCapture:
             audio = audio[idx_floor] * (1 - frac) + audio[idx_ceil] * frac
         return audio
 
-    def _restart_stream(self):
+    def _restart_stream(self, *, advance_source_revision=True):
         """Restart stream with new default device."""
         with self._lock:
+            if advance_source_revision:
+                self.source_revision += 1
+                self.discard_pending_audio()
             self._close_stream()
             self._pa.terminate()
             self._pa = pyaudio.PyAudio()
@@ -301,12 +312,8 @@ class AudioCapture:
             if self._restart_event.is_set():
                 self._restart_event.clear()
                 try:
-                    self._restart_stream()
-                    while not self.audio_queue.empty():
-                        try:
-                            self.audio_queue.get_nowait()
-                        except queue.Empty:
-                            break
+                    self._restart_stream(advance_source_revision=False)
+                    self.discard_pending_audio()
                     log.info(f"Audio capture restarted on: {self._current_device_name}")
                 except Exception as e:
                     log.error(f"Restart after device change failed: {e}")
@@ -353,6 +360,7 @@ class AudioCapture:
 
             # Read loopback chunk or generate silence for mic-only mode
             source_name = self._device_name
+            mic_name = self._mic_device_name
             loopback_audio = None
             if self._loopback_disabled:
                 time.sleep(self.chunk_duration)
@@ -429,7 +437,8 @@ class AudioCapture:
 
             with self._lock:
                 # Discard an in-flight chunk when the selected source changes.
-                if self._restart_event.is_set() or source_name != self._device_name:
+                if (self._restart_event.is_set() or self._mic_restart_event.is_set()
+                        or source_name != self._device_name or mic_name != self._mic_device_name):
                     continue
                 try:
                     self.audio_queue.put_nowait((audio, mic_rms))

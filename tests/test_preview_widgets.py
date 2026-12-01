@@ -137,3 +137,19 @@ def test_failed_translation_finishes_without_a_permanent_pending_label(windows):
     assert windows[0]._messages[1]._translated == ""
     assert windows[0]._messages[1]._trans_label.text() == ""
     assert windows[1]._sentences == [("Hello", {"zh": ""})]
+
+
+def test_monitor_displays_server_vad_status_and_restores_percentage(windows):
+    overlay, _ = windows
+    monitor = overlay._monitor
+    for status, value in (("SPEECH", 100), ("SILENCE", 0), ("WAITING", 0)):
+        overlay.update_monitor(0.1, status)
+        assert not monitor._vad_bar.isHidden()
+        assert monitor._vad_bar.value() == value
+        assert monitor._vad_bar.format() == status
+    overlay.update_monitor(0.0, None)
+    assert monitor._vad_bar.isHidden()
+    overlay.update_monitor(0.1, 0.75)
+    assert not monitor._vad_bar.isHidden()
+    assert monitor._vad_bar.value() == 75
+    assert monitor._vad_bar.format() == "%v%"

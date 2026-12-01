@@ -134,6 +134,8 @@ def asr_model_id(
         return ASR_MODEL_IDS_HF[engine_type]
     return ASR_MODEL_IDS[engine_type]
 
+DEFAULT_CRISPASR_URL = "ws://127.0.0.1:8082/v1/realtime"
+
 ASR_DISPLAY_NAMES = {
     "funasr": "FunASR",
     "sensevoice": "SenseVoice Small",
@@ -142,6 +144,7 @@ ASR_DISPLAY_NAMES = {
     "whisper": "Whisper",
     "anime-whisper": "Anime-Whisper",
     "remote-whisper": "Remote-Whisper",
+    "crispasr": "CrispASR",
 }
 
 _MODEL_SIZE_BYTES = {
@@ -454,6 +457,8 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
 
 
 def get_missing_models(engine, model_size, hub) -> list:
+    if engine == "crispasr":
+        return []
     missing = []
     if not is_silero_cached():
         missing.append(

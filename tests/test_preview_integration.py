@@ -11,6 +11,9 @@ from live_preview import LivePreview
 
 def app_fixture():
     app = LiveTranslateApp.__new__(LiveTranslateApp)
+    app._asr_type = None
+    app._asr_generation = 0
+    app._asr_lock = threading.RLock()
     events, writes = [], []
     app._overlay = app._subwin = None
     app._target_language = "zh"

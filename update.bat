@@ -54,6 +54,13 @@ if not exist ".venv\Scripts\pip.exe" (
     exit /b %errorlevel%
 )
 
+if not exist ".venv\.livetranslate-ready" (
+    echo Environment setup is incomplete, running install.bat...
+    call install.bat
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
+
 :: Update dependencies
 echo.
 echo Updating dependencies...
@@ -62,17 +69,19 @@ set "PIP_CACHE_DIR=%~dp0.pip-cache"
 set "TMP=%~dp0.tmp"
 set "TEMP=%~dp0.tmp"
 if not exist "%~dp0.tmp" mkdir "%~dp0.tmp"
+set "INSTALL_MODE=normal"
+if exist ".venv\.livetranslate-ready" (
+    set /p INSTALL_MODE=<".venv\.livetranslate-ready"
+)
+if /i not "%INSTALL_MODE%"=="crispasr" set "INSTALL_MODE=normal"
 del /q ".venv\.livetranslate-ready" >nul 2>&1
-.venv\Scripts\pip.exe install -r requirements.txt --quiet
+if /i "%INSTALL_MODE%"=="crispasr" (
+    .venv\Scripts\pip.exe install -r requirements-crispasr.txt --quiet
+) else (
+    .venv\Scripts\pip.exe install -r requirements.txt --quiet
+)
 if errorlevel 1 (
     echo [ERROR] Failed to update dependencies.
-    pause
-    exit /b 1
-)
-
-.venv\Scripts\pip.exe install "yasbd-lib>=0.15,<1.0" --quiet
-if errorlevel 1 (
-    echo [ERROR] Failed to install yasbd-lib.
     pause
     exit /b 1
 )
@@ -84,7 +93,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-> ".venv\.livetranslate-ready" echo %DATE% %TIME%
+> ".venv\.livetranslate-ready" echo %INSTALL_MODE%
 
 rd /s /q "%~dp0.pip-cache" >nul 2>&1
 rd /s /q "%~dp0.tmp" >nul 2>&1

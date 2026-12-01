@@ -9,8 +9,10 @@ audio:
   chunk_duration: 0.032
 
 asr:
-  # ASR engine: whisper, funasr, anime-whisper
+  # ASR engine: whisper, funasr, anime-whisper, remote-whisper, crispasr
   asr_engine: "funasr"
+  # CrispASR Realtime WebSocket (one port above --ws-port)
+  crispasr_url: "ws://127.0.0.1:8082/v1/realtime"
   # Model size: tiny, base, small, medium, large-v3
   model_size: "medium"
   # FunASR model: sensevoice-small, funasr-nano-2512, funasr-mlt-nano-2512
@@ -23,7 +25,7 @@ asr:
   language: "auto"
   # Minimum speech duration (seconds) before sending to ASR
   min_speech_duration: 1.0
-  # Maximum speech duration (seconds) before forced segmentation
+  # Maximum speech duration (seconds) before forced segmentation or CrispASR commit
   max_speech_duration: 8.0
   # VAD threshold (0.0 - 1.0)
   vad_threshold: 0.5

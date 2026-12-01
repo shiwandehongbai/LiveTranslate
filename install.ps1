@@ -1,6 +1,11 @@
 # LiveTranslate - One-click installer
 # Usage: Double-click install.bat (or run: powershell -ExecutionPolicy Bypass -File install.ps1)
 
+param(
+    [ValidateSet("normal", "crispasr")][string]$Mode,
+    [switch]$NoPause
+)
+
 $ErrorActionPreference = "Stop"
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ProjectDir
@@ -50,6 +55,16 @@ Write-Host "========================================" -ForegroundColor Magenta
 Write-Host "   LiveTranslate Installer" -ForegroundColor Magenta
 Write-Host "========================================" -ForegroundColor Magenta
 
+if (-not $Mode) {
+    Write-Host "  [1] Normal (all ASR engines)" -ForegroundColor White
+    Write-Host "  [2] CrispASR (client dependencies only)" -ForegroundColor White
+    do {
+        $choice = Read-Host "  Select installation mode [1]"
+    } while ($choice -notin @("", "1", "2"))
+    $Mode = if ($choice -eq "2") { "crispasr" } else { "normal" }
+}
+Write-Host "  Installation mode: $Mode"
+
 Enable-SystemProxy
 
 # Keep pip's download cache (several GB with CUDA torch) and temp files in
@@ -97,7 +112,17 @@ function Find-Python {
     return $null
 }
 
-$PythonCmd = Find-Python
+$ExistingPython = Join-Path $ProjectDir ".venv\Scripts\python.exe"
+$PythonCmd = $null
+if (Test-Path $ExistingPython) {
+    try {
+        $ver = & $ExistingPython --version 2>&1
+        if ($LASTEXITCODE -eq 0 -and $ver -match "Python 3\.(10|11|12)\.") {
+            $PythonCmd = $ExistingPython
+        }
+    } catch {}
+}
+if (-not $PythonCmd) { $PythonCmd = Find-Python }
 
 if (-not $PythonCmd) {
     Write-Warn "No supported Python (3.10-3.12) found"
@@ -118,7 +143,7 @@ if (-not $PythonCmd) {
             & winget install Python.Python.3.12 --accept-package-agreements --accept-source-agreements
             if ($LASTEXITCODE -ne 0) {
                 Write-Err "winget install failed"
-                Read-Host "Press Enter to exit"
+                if (-not $NoPause) { Read-Host "Press Enter to exit" }
                 exit 1
             }
 
@@ -128,19 +153,19 @@ if (-not $PythonCmd) {
             $PythonCmd = Find-Python
             if (-not $PythonCmd) {
                 Write-Err "Python installed but not found in PATH. Please close this window, reopen, and run install.bat again."
-                Read-Host "Press Enter to exit"
+                if (-not $NoPause) { Read-Host "Press Enter to exit" }
                 exit 1
             }
         } else {
             Write-Err "Python 3.10-3.12 is required. Please install from https://www.python.org/downloads/"
-            Read-Host "Press Enter to exit"
+            if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 1
         }
     } else {
         Write-Err "Python 3.10-3.12 not found and winget is not available."
         Write-Host "  Please install Python from https://www.python.org/downloads/" -ForegroundColor Yellow
         Write-Host "  Make sure to check 'Add Python to PATH' during installation." -ForegroundColor Yellow
-        Read-Host "Press Enter to exit"
+        if (-not $NoPause) { Read-Host "Press Enter to exit" }
         exit 1
     }
 }
@@ -174,7 +199,7 @@ if (Test-Path ".venv") {
         & $PythonCmd -m venv .venv
         if ($LASTEXITCODE -ne 0) {
             Write-Err "Failed to create venv"
-            Read-Host "Press Enter to exit"
+            if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 1
         }
         Write-Ok "Created .venv"
@@ -183,7 +208,7 @@ if (Test-Path ".venv") {
     & $PythonCmd -m venv .venv
     if ($LASTEXITCODE -ne 0) {
         Write-Err "Failed to create venv"
-        Read-Host "Press Enter to exit"
+        if (-not $NoPause) { Read-Host "Press Enter to exit" }
         exit 1
     }
     Write-Ok "Created .venv"
@@ -191,6 +216,24 @@ if (Test-Path ".venv") {
 
 $Pip = ".venv\Scripts\pip.exe"
 $Python = ".venv\Scripts\python.exe"
+
+# Do not mark an incomplete install as ready.
+Remove-Item -LiteralPath $ReadyMarker -Force -ErrorAction SilentlyContinue
+
+# Older portable environments created by uv may not contain pip.
+if (-not (Test-Path $Pip)) {
+    $BundledUv = Join-Path $ProjectDir "tools\uv.exe"
+    if (Test-Path $BundledUv) {
+        & $BundledUv pip install --python $Python pip
+    } else {
+        & $Python -m ensurepip --upgrade
+    }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $Pip)) {
+        Write-Err "Failed to install pip"
+        if (-not $NoPause) { Read-Host "Press Enter to exit" }
+        exit 1
+    }
+}
 
 # Upgrade pip first
 Write-Step "Upgrading pip..."
@@ -201,6 +244,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Ok "pip upgraded"
 }
 
+if ($Mode -eq "normal") {
 # ── Step 3: Detect GPU ──
 Write-Step "Detecting GPU..."
 
@@ -249,9 +293,6 @@ if ($HasNvidia) {
 # ── Step 4: Install PyTorch ──
 Write-Step "Installing PyTorch (this may take a few minutes)..."
 
-# Do not let an interrupted install look complete to start.bat.
-Remove-Item -LiteralPath $ReadyMarker -Force -ErrorAction SilentlyContinue
-
 if ($HasNvidia) {
     Write-Host "  Using index: $CudaVer" -ForegroundColor Gray
     & $Pip install torch torchaudio --index-url https://download.pytorch.org/whl/$CudaVer
@@ -261,44 +302,30 @@ if ($HasNvidia) {
 
 if ($LASTEXITCODE -ne 0) {
     Write-Err "PyTorch installation failed"
-    Read-Host "Press Enter to exit"
+    if (-not $NoPause) { Read-Host "Press Enter to exit" }
     exit 1
 }
 Write-Ok "PyTorch installed"
+} else {
+    Write-Step "Skipping GPU detection and PyTorch (CrispASR mode)"
+}
 
-# ── Step 5: Install dependencies ──
-Write-Step "Installing dependencies from requirements.txt..."
-
-& $Pip install -r requirements.txt
+# ── Step 5: Install mode-specific dependencies ──
+if ($Mode -eq "crispasr") {
+    Write-Step "Installing dependencies from requirements-crispasr.txt..."
+    & $Pip install -r requirements-crispasr.txt
+} else {
+    Write-Step "Installing dependencies from requirements.txt..."
+    & $Pip install -r requirements.txt
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Err "Failed to install dependencies"
-    Read-Host "Press Enter to exit"
+    if (-not $NoPause) { Read-Host "Press Enter to exit" }
     exit 1
 }
 Write-Ok "Dependencies installed"
 
-# ── Step 6: Install yasbd-lib for incremental ASR sentence splitting ──
-Write-Step "Installing yasbd-lib..."
-
-& $Pip install "yasbd-lib>=0.15,<1.0"
-if ($LASTEXITCODE -ne 0) {
-    Write-Err "yasbd-lib installation failed"
-    Read-Host "Press Enter to exit"
-    exit 1
-}
-Write-Ok "yasbd-lib installed"
-
-# ── Step 7: Verify environment ──
-Write-Step "Verifying installed dependencies..."
-
-& $Python -m pip check
-if ($LASTEXITCODE -ne 0) {
-    Write-Err "Installed dependencies are inconsistent"
-    Read-Host "Press Enter to exit"
-    exit 1
-}
-
-Set-Content -LiteralPath $ReadyMarker -Value (Get-Date -Format o) -Encoding ascii
+Set-Content -LiteralPath $ReadyMarker -Value $Mode -Encoding ascii
 Write-Ok "Environment is ready"
 
 Remove-Item -Recurse -Force $env:PIP_CACHE_DIR, $env:TMP -ErrorAction SilentlyContinue
@@ -313,6 +340,10 @@ Write-Host "  To start LiveTranslate:" -ForegroundColor White
 Write-Host "    Double-click start.bat" -ForegroundColor Yellow
 Write-Host "    or run: .venv\Scripts\python.exe main.py" -ForegroundColor Yellow
 Write-Host ""
-Write-Host "  First launch will download ASR models (~1GB)." -ForegroundColor White
+if ($Mode -eq "normal") {
+    Write-Host "  First launch may download ASR models (~1GB)." -ForegroundColor White
+} else {
+    Write-Host "  CrispASR uses an external ASR server; no local ASR models are downloaded." -ForegroundColor White
+}
 Write-Host ""
-Read-Host "Press Enter to exit"
+if (-not $NoPause) { Read-Host "Press Enter to exit" }
